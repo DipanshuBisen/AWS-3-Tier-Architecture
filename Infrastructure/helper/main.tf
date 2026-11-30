@@ -20,10 +20,7 @@ provider "aws" {
 }
 
 
-
-
-
-#VPC Creation for helper(Bastion, Packer and Jenkins)
+#VPC Creation for helper(Bastion and Packer )
 module "helper_vpc" {
   source = "../modules/helper_vpc"
 
