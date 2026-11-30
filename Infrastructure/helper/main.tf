@@ -262,11 +262,3 @@ resource "aws_route" "uat_to_helper" {
   transit_gateway_id = aws_ec2_transit_gateway.main.id
 }
 
-#Jenkins Controller and Agent EC2 instance
-module "jenkins_ec2" {
-  source = "../modules/jenkins_ec2"
-
-  environment = var.environment
-  helper_subnet_id =module.helper_vpc.heleper_public_subnet_id
-  helper_vpc_id = module.helper_vpc.helper_vpc_id
-}
