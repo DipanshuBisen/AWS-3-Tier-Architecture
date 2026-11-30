@@ -1,12 +1,539 @@
-pipeline{
-    agent any
+
+pipeline {
+    agent {
+        label 'terraform-agent'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 120, unit: 'MINUTES')
+        skipDefaultCheckout(false)
+    }
+
+    parameters {
+        booleanParam(
+            name: 'RUN_APPLY',
+            defaultValue: true,
+            description: 'Allow Terraform apply on main after successful plans'
+        )
+    }
 
     environment {
+        AWS_REGION = 'ap-south-1'
 
+        // Replace with your actual Terraform state bucket
+        TF_STATE_BUCKET = 'REPLACE-WITH-YOUR-TERRAFORM-STATE-BUCKET'
+
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+
+        INFRA_DIR = 'Infrastructure'
+        PLAN_DIR = '.ci-plans'
+
+        // Deployment branch
+        DEPLOY_BRANCH = 'main'
     }
 
-    stages{
-        
+    stages {
+
+        // --------------------------------------------------
+        // 1. CHECKOUT
+        // --------------------------------------------------
+        stage('Checkout') {
+            steps {
+                checkout scm
+
+                sh '''
+                    set -eu
+
+                    echo "Commit:"
+                    git rev-parse HEAD
+
+                    echo "Branch:"
+                    git branch --show-current || true
+
+                    echo "Terraform version:"
+                    terraform version
+
+                    echo "AWS identity:"
+                    aws sts get-caller-identity
+                '''
+            }
+        }
+
+        // --------------------------------------------------
+        // 2. DETECT CHANGES
+        // --------------------------------------------------
+        stage('Detect Changes') {
+            steps {
+                script {
+                    def environments = [
+                        'DEV',
+                        'QA',
+                        'UAT',
+                        'PRE-PROD',
+                        'PROD',
+                        'DR'
+                    ]
+
+                    def selected = []
+                    def changedFiles = []
+                    def moduleChanged = false
+                    def pipelineChanged = false
+                    def backendChanged = false
+                    def helperChanged = false
+
+                    sh '''
+                        set -eu
+
+                        git fetch origin --prune
+                    '''
+
+                    if (env.CHANGE_ID) {
+                        // Pull Request comparison
+                        def target = env.CHANGE_TARGET
+
+                        sh """
+                            set -eu
+                            git fetch origin ${target}
+                        """
+
+                        def base = sh(
+                            script: "git merge-base HEAD origin/${target}",
+                            returnStdout: true
+                        ).trim()
+
+                        changedFiles = sh(
+                            script: "git diff --name-only ${base} HEAD",
+                            returnStdout: true
+                        ).trim().split('\n').findAll {
+                            it?.trim()
+                        }
+                    } else {
+                        // Post-merge/main or regular branch comparison
+                        def previous = sh(
+                            script: "git rev-parse HEAD^",
+                            returnStdout: true
+                        ).trim()
+
+                        changedFiles = sh(
+                            script: "git diff --name-only ${previous} HEAD",
+                            returnStdout: true
+                        ).trim().split('\n').findAll {
+                            it?.trim()
+                        }
+                    }
+
+                    echo 'Changed files:'
+                    changedFiles.each {
+                        echo " - ${it}"
+                    }
+
+                    moduleChanged = changedFiles.any {
+                        it.startsWith('Infrastructure/modules/')
+                    }
+
+                    pipelineChanged = changedFiles.any {
+                        it.startsWith('Jenkins-Pipeline/')
+                    }
+
+                    backendChanged = changedFiles.any {
+                        it.startsWith('Infrastructure/bootstrap/s3-backend/') ||
+                        it.startsWith('Infrastructure/.terraform.lock.hcl')
+                    }
+
+                    helperChanged = changedFiles.any {
+                        it.startsWith('Infrastructure/helper/')
+                    }
+
+                    // Select environments based on file changes
+                    environments.each { environmentName ->
+
+                        def prefix =
+                            "Infrastructure/environments/${environmentName}/"
+
+                        if (changedFiles.any { it.startsWith(prefix) }) {
+                            selected.add(environmentName)
+                        }
+                    }
+
+                    // Shared modules affect every environment
+                    if (moduleChanged) {
+                        selected = environments
+                    }
+
+                    // Pipeline logic changes: run all plans for assessment,
+                    // but do not automatically deploy infrastructure
+                    // just because the Jenkinsfile changed.
+                    if (pipelineChanged && selected.isEmpty()) {
+                        echo 'Pipeline file changed without Terraform environment changes.'
+                    }
+
+                    // Backend changes require a dedicated controlled
+                    // migration process, not an ordinary environment apply.
+                    if (backendChanged) {
+                        error(
+                            'Backend configuration/bootstrap changes detected. ' +
+                            'Use the dedicated backend migration workflow.'
+                        )
+                    }
+
+                    // Helper changes are managed by a separate pipeline.
+                    if (helperChanged) {
+                        echo 'Helper infrastructure changes detected.'
+                        echo 'These are managed by the separate helper pipeline.'
+                    }
+
+                    // Store the selected environments
+                    env.SELECTED_ENVS = selected.join(',')
+                    env.MODULE_CHANGED = moduleChanged.toString()
+                    env.PIPELINE_CHANGED = pipelineChanged.toString()
+                    env.HELPER_CHANGED = helperChanged.toString()
+
+                    echo "Selected environments: ${env.SELECTED_ENVS}"
+                    echo "Shared module change: ${env.MODULE_CHANGED}"
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // 3. TOOL CHECK
+        // --------------------------------------------------
+        stage('Tool Check') {
+            steps {
+                sh '''
+                    set -eu
+
+                    terraform version
+                    tflint --version
+                    checkov --version
+                    trivy --version
+                    aws --version
+                    git --version
+                '''
+            }
+        }
+
+        // --------------------------------------------------
+        // 4. TERRAFORM FORMAT
+        // --------------------------------------------------
+        stage('Terraform Format') {
+            steps {
+                sh '''
+                    set -eu
+
+                    terraform fmt \
+                        -check \
+                        -recursive \
+                        Infrastructure
+                '''
+            }
+        }
+
+        // --------------------------------------------------
+        // 5. TFLINT
+        // --------------------------------------------------
+        stage('TFLint') {
+            when {
+                expression {
+                    return env.SELECTED_ENVS?.trim()
+                }
+            }
+
+            steps {
+                script {
+                    env.SELECTED_ENVS.split(',').each { environmentName ->
+
+                        sh """
+                            set -eu
+
+                            echo "Running TFLint for ${environmentName}"
+
+                            tflint \
+                                --chdir=Infrastructure/environments/${environmentName} \
+                                --recursive
+                        """
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // 6. CHECKOV
+        // --------------------------------------------------
+        stage('Checkov Security Scan') {
+            steps {
+                sh '''
+                    set -eu
+
+                    checkov \
+                        --directory Infrastructure \
+                        --framework terraform \
+                        --compact
+                '''
+            }
+        }
+
+        // --------------------------------------------------
+        // 7. TRIVY
+        // --------------------------------------------------
+        stage('Trivy Configuration Scan') {
+            steps {
+                sh '''
+                    set -eu
+
+                    trivy config \
+                        --exit-code 1 \
+                        --severity HIGH,CRITICAL \
+                        Infrastructure
+                '''
+            }
+        }
+
+        // --------------------------------------------------
+        // 8. TERRAFORM INIT / VALIDATE / PLAN
+        // --------------------------------------------------
+        stage('Terraform Init Validate Plan') {
+            when {
+                expression {
+                    return env.SELECTED_ENVS?.trim()
+                }
+            }
+
+            steps {
+                script {
+                    def environments = env.SELECTED_ENVS.split(',')
+
+                    sh """
+                        set -eu
+                        mkdir -p ${PLAN_DIR}
+                    """
+
+                    environments.each { environmentName ->
+
+                        def directory =
+                            "Infrastructure/environments/${environmentName}"
+
+                        def stateKey =
+                            "${environmentName.toLowerCase()}/terraform.tfstate"
+
+                        echo "Planning environment: ${environmentName}"
+
+                        sh """
+                            set -eu
+
+                            cd ${directory}
+
+                            terraform init \
+                                -input=false \
+                                -reconfigure \
+                                -backend-config="bucket=${TF_STATE_BUCKET}" \
+                                -backend-config="key=${stateKey}" \
+                                -backend-config="region=${AWS_REGION}" \
+                                -backend-config="encrypt=true" \
+                                -backend-config="use_lockfile=true"
+
+                            terraform validate
+
+                            terraform plan \
+                                -input=false \
+                                -lock-timeout=5m \
+                                -out="../../../../${PLAN_DIR}/${environmentName}.tfplan"
+
+                            terraform show \
+                                -no-color \
+                                "../../../../${PLAN_DIR}/${environmentName}.tfplan" \
+                                > "../../../../${PLAN_DIR}/${environmentName}.txt"
+                        """
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // 9. PLAN SUMMARY
+        // --------------------------------------------------
+        stage('Plan Summary') {
+            when {
+                expression {
+                    return env.SELECTED_ENVS?.trim()
+                }
+            }
+
+            steps {
+                script {
+                    env.SELECTED_ENVS.split(',').each { environmentName ->
+
+                        sh """
+                            set -eu
+
+                            echo "================================="
+                            echo "PLAN: ${environmentName}"
+                            echo "================================="
+
+                            cat ${PLAN_DIR}/${environmentName}.txt
+                        """
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // 10. APPLY
+        // --------------------------------------------------
+        stage('Terraform Apply') {
+            when {
+                allOf {
+                    expression {
+                        return env.SELECTED_ENVS?.trim()
+                    }
+
+                    expression {
+                        return params.RUN_APPLY
+                    }
+
+                    expression {
+                        return !env.CHANGE_ID
+                    }
+
+                    expression {
+                        return env.BRANCH_NAME == env.DEPLOY_BRANCH
+                    }
+                }
+            }
+
+            steps {
+                script {
+                    def deploymentOrder = [
+                        'DEV',
+                        'QA',
+                        'UAT',
+                        'PRE-PROD',
+                        'PROD',
+                        'DR'
+                    ]
+
+                    def selected = env.SELECTED_ENVS.split(',')
+
+                    deploymentOrder.each { environmentName ->
+
+                        if (selected.contains(environmentName)) {
+
+                            // Approval required for controlled environments
+                            if ([
+                                'UAT',
+                                'PRE-PROD',
+                                'PROD',
+                                'DR'
+                            ].contains(environmentName)) {
+
+                                input(
+                                    message:
+                                        "Approve Terraform apply for ${environmentName}?",
+                                    ok: "Approve ${environmentName}",
+                                    submitter: 'terraform-approvers'
+                                )
+                            }
+
+                            echo "Applying ${environmentName}"
+
+                            def directory =
+                                "Infrastructure/environments/${environmentName}"
+
+                            sh """
+                                set -eu
+
+                                cd ${directory}
+
+                                terraform apply \
+                                    -input=false \
+                                    -lock-timeout=5m \
+                                    "../../../../${PLAN_DIR}/${environmentName}.tfplan"
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // 11. POST DEPLOYMENT
+        // --------------------------------------------------
+        stage('Post Deployment Verification') {
+            when {
+                allOf {
+                    expression {
+                        return env.SELECTED_ENVS?.trim()
+                    }
+
+                    expression {
+                        return params.RUN_APPLY
+                    }
+
+                    expression {
+                        return !env.CHANGE_ID
+                    }
+
+                    expression {
+                        return env.BRANCH_NAME == env.DEPLOY_BRANCH
+                    }
+                }
+            }
+
+            steps {
+                script {
+                    env.SELECTED_ENVS.split(',').each { environmentName ->
+
+                        echo "Deployment verification: ${environmentName}"
+
+                        sh '''
+                            set -eu
+
+                            aws sts get-caller-identity
+                        '''
+                    }
+                }
+            }
+        }
     }
-    
+
+    // ------------------------------------------------------
+    // POST
+    // ------------------------------------------------------
+    post {
+
+        success {
+            echo 'Terraform pipeline completed successfully.'
+        }
+
+        failure {
+            echo 'Terraform pipeline failed. Review the failed stage.'
+        }
+
+        aborted {
+            echo 'Terraform pipeline was aborted.'
+        }
+
+        always {
+            sh '''
+                set +e
+
+                rm -rf .ci-plans
+
+                find Infrastructure \
+                    -type d \
+                    -name ".terraform" \
+                    -prune \
+                    -exec rm -rf {} \\;
+
+                find Infrastructure \
+                    -type f \
+                    -name "terraform.tfstate*" \
+                    -delete
+            '''
+
+            echo 'Pipeline cleanup completed.'
+        }
+    }
 }
