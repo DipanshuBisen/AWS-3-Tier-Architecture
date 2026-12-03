@@ -45,6 +45,12 @@ pipeline {
 
                     git status --short
                 '''
+
+                stash(
+                    name: 'source-code',
+                    includes: '**/*,.git/**',
+                    useDefaultExcludes: false
+                )
             }
         }
 
@@ -61,6 +67,8 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+                
                 script {
 
                     def allEnvs = [
