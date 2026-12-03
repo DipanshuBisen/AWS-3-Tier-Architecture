@@ -1,9 +1,7 @@
 
 pipeline {
-
-    agent {
-        label 'terraform-agent'
-    }
+    //Giving stage level agent
+    agent none
 
     options {
         timestamps()
@@ -27,6 +25,11 @@ pipeline {
         // ==========================================
 
         stage('Checkout') {
+            
+            agent {
+                    label 'terraform-agent'
+            }
+
             steps {
                 checkout scm
 
@@ -47,6 +50,11 @@ pipeline {
         // ==========================================
 
         stage('Change Detection') {
+            
+            agent {
+                    label 'terraform-agent'
+            }
+            
             steps {
                 script {
 
