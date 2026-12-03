@@ -17,6 +17,7 @@ pipeline {
         TF_IN_AUTOMATION = 'true'
         TF_INPUT = 'false'
         TF_PLAN = 'tfplan'
+        RUN_HELPER = 'false'
     }
 
     stages {
@@ -31,8 +32,8 @@ pipeline {
 
                 sh '''
                     echo "================================"
-                    echo "Branch: ${BRANCH_NAME}"
-                    echo "Build: ${BUILD_NUMBER}"
+                    echo "Branch: $BRANCH_NAME"
+                    echo "Build: $BUILD_NUMBER"
                     echo "================================"
 
                     git status --short
@@ -46,13 +47,15 @@ pipeline {
         // ==========================================
 
         stage('Change Detection') {
-
             steps {
-
                 script {
 
                     def baseCommit = ''
                     def changedFiles = ''
+
+                    // ----------------------------------
+                    // PULL REQUEST CHANGE DETECTION
+                    // ----------------------------------
 
                     if (env.CHANGE_ID) {
 
@@ -85,39 +88,76 @@ pipeline {
 
                     }
 
+                    // ----------------------------------
+                    // MAIN BRANCH CHANGE DETECTION
+                    // ----------------------------------
+
                     else if (env.BRANCH_NAME == 'main') {
 
                         echo "Main branch detected"
 
-                        if (
-                            env.GIT_PREVIOUS_SUCCESSFUL_COMMIT &&
-                            sh(
+                        // First preference:
+                        // Previous successful build commit
+
+                        if (env.GIT_PREVIOUS_SUCCESSFUL_COMMIT) {
+
+                            def previousCommitExists = sh(
                                 script: """
                                     git cat-file -e \
                                     ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT}^{commit}
                                 """,
                                 returnStatus: true
                             ) == 0
-                        ) {
 
-                            baseCommit =
-                                env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
+                            def previousCommitIsAncestor = false
+
+                            if (previousCommitExists) {
+
+                                previousCommitIsAncestor = sh(
+                                    script: """
+                                        git merge-base --is-ancestor \
+                                        ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT} HEAD
+                                    """,
+                                    returnStatus: true
+                                ) == 0
+
+                            }
+
+                            if (previousCommitIsAncestor) {
+
+                                baseCommit =
+                                    env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
+
+                                echo "Using previous successful commit"
+
+                            }
 
                         }
 
-                        else if (
-                            sh(
+                        // Second preference:
+                        // Previous commit in Git history
+
+                        if (!baseCommit) {
+
+                            def parentExists = sh(
                                 script: 'git rev-parse HEAD^',
                                 returnStatus: true
                             ) == 0
-                        ) {
 
-                            baseCommit = sh(
-                                script: 'git rev-parse HEAD^',
-                                returnStdout: true
-                            ).trim()
+                            if (parentExists) {
+
+                                baseCommit = sh(
+                                    script: 'git rev-parse HEAD^',
+                                    returnStdout: true
+                                ).trim()
+
+                                echo "Using previous Git commit"
+
+                            }
 
                         }
+
+                        // Compare changes when base commit exists
 
                         if (baseCommit) {
 
@@ -129,26 +169,49 @@ pipeline {
                                 returnStdout: true
                             ).trim()
 
-                        } else {
+                        }
 
-                            // First build: inspect all tracked files
+                        // First-ever build:
+                        // No previous successful commit
+                        // No parent commit
+                        // Inspect all tracked repository files
+
+                        else {
+
+                            echo "FIRST MAIN BRANCH BUILD DETECTED"
+
+                            echo "Inspecting all tracked files"
 
                             changedFiles = sh(
                                 script: 'git ls-files',
                                 returnStdout: true
                             ).trim()
+
                         }
 
                     }
 
+                    // ----------------------------------
+                    // FEATURE / OTHER BRANCH
+                    // ----------------------------------
+
                     else {
 
                         echo "Not a PR or main branch"
+
                         env.RUN_HELPER = 'false'
+
                     }
 
 
-                    echo "Changed files:"
+                    // ----------------------------------
+                    // CHECK RELEVANT FILE CHANGES
+                    // ----------------------------------
+
+                    echo "================================"
+                    echo "Changed Files:"
+                    echo "================================"
+
                     echo changedFiles
 
                     def relevantChange = changedFiles
@@ -158,25 +221,32 @@ pipeline {
                             file.startsWith(
                                 'Infrastructure/helper/'
                             ) ||
+
                             file.startsWith(
                                 'Infrastructure/modules/'
                             ) ||
+
                             file == 'Jenkinsfile-infra-helper' ||
+
                             file == 'Infrastructure/.tflint.hcl'
 
                         }
 
-                    env.RUN_HELPER =
-                        relevantChange.toString()
+                    env.RUN_HELPER = relevantChange.toString()
 
+                    echo "================================"
                     echo "Run Helper Pipeline: ${env.RUN_HELPER}"
+                    echo "================================"
 
                     if (!relevantChange) {
+
                         echo "No relevant Helper changes found."
+
+                        echo "Skipping Helper CI/CD pipeline."
+
                     }
 
                 }
-
             }
         }
 
@@ -332,13 +402,17 @@ pipeline {
         stage('PR Trust Check') {
 
             when {
+
                 allOf {
+
                     changeRequest()
 
                     expression {
                         env.RUN_HELPER == 'true'
                     }
+
                 }
+
             }
 
             steps {
@@ -362,7 +436,7 @@ pipeline {
 
 
         // ==========================================
-        // 9. AWS IDENTITY CHECK
+        // 9. AWS AUTHENTICATION CHECK
         // ==========================================
 
         stage('AWS Authentication Check') {
@@ -417,7 +491,6 @@ pipeline {
                     '''
 
                 }
-
             }
         }
 
@@ -453,13 +526,12 @@ pipeline {
                             -input=false \
                             -no-color \
                             -lock-timeout=5m \
-                            -out=${TF_PLAN}
+                            -out="$TF_PLAN"
 
-                        terraform show -no-color ${TF_PLAN}
+                        terraform show -no-color "$TF_PLAN"
                     '''
 
                 }
-
             }
         }
 
@@ -489,6 +561,7 @@ pipeline {
                 timeout(time: 30, unit: 'MINUTES') {
 
                     input(
+
                         message: '''
                         Review the Terraform Plan.
 
@@ -498,6 +571,7 @@ pipeline {
                         ok: 'Approve Deployment',
 
                         submitterParameter: 'APPROVED_BY'
+
                     )
 
                 }
@@ -536,11 +610,10 @@ pipeline {
                         terraform apply \
                             -input=false \
                             -lock-timeout=5m \
-                            ${TF_PLAN}
+                            "$TF_PLAN"
                     '''
 
                 }
-
             }
         }
 
@@ -580,7 +653,6 @@ pipeline {
                     '''
 
                 }
-
             }
         }
 
@@ -617,12 +689,13 @@ pipeline {
         aborted {
 
             echo 'Helper deployment was aborted.'
+
         }
 
         always {
 
             sh '''
-                rm -f Infrastructure/helper/tfplan
+                rm -f Infrastructure/helper/tfplan || true
             '''
 
             deleteDir()
