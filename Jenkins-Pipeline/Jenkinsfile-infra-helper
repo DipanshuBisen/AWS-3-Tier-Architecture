@@ -1,0 +1,634 @@
+
+pipeline {
+
+    agent {
+        label 'terraform-agent'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 90, unit: 'MINUTES')
+        skipDefaultCheckout(true)
+    }
+
+    environment {
+        TF_ROOT = 'Infrastructure/helper'
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+        TF_PLAN = 'tfplan'
+    }
+
+    stages {
+
+        // ==========================================
+        // 1. CHECKOUT
+        // ==========================================
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+
+                sh '''
+                    echo "================================"
+                    echo "Branch: ${BRANCH_NAME}"
+                    echo "Build: ${BUILD_NUMBER}"
+                    echo "================================"
+
+                    git status --short
+                '''
+            }
+        }
+
+
+        // ==========================================
+        // 2. CHANGE DETECTION
+        // ==========================================
+
+        stage('Change Detection') {
+
+            steps {
+
+                script {
+
+                    def baseCommit = ''
+                    def changedFiles = ''
+
+                    if (env.CHANGE_ID) {
+
+                        echo "Pull Request detected"
+
+                        if (!env.CHANGE_TARGET) {
+                            error("CHANGE_TARGET is missing")
+                        }
+
+                        sh """
+                            git fetch --no-tags origin \
+                            +refs/heads/${env.CHANGE_TARGET}:refs/remotes/origin/${env.CHANGE_TARGET}
+                        """
+
+                        baseCommit = sh(
+                            script: """
+                                git merge-base \
+                                origin/${env.CHANGE_TARGET} HEAD
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        changedFiles = sh(
+                            script: """
+                                git diff --name-only \
+                                ${baseCommit}...HEAD
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                    }
+
+                    else if (env.BRANCH_NAME == 'main') {
+
+                        echo "Main branch detected"
+
+                        if (
+                            env.GIT_PREVIOUS_SUCCESSFUL_COMMIT &&
+                            sh(
+                                script: """
+                                    git cat-file -e \
+                                    ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT}^{commit}
+                                """,
+                                returnStatus: true
+                            ) == 0
+                        ) {
+
+                            baseCommit =
+                                env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
+
+                        }
+
+                        else if (
+                            sh(
+                                script: 'git rev-parse HEAD^',
+                                returnStatus: true
+                            ) == 0
+                        ) {
+
+                            baseCommit = sh(
+                                script: 'git rev-parse HEAD^',
+                                returnStdout: true
+                            ).trim()
+
+                        }
+
+                        if (baseCommit) {
+
+                            changedFiles = sh(
+                                script: """
+                                    git diff --name-only \
+                                    ${baseCommit} HEAD
+                                """,
+                                returnStdout: true
+                            ).trim()
+
+                        } else {
+
+                            // First build: inspect all tracked files
+
+                            changedFiles = sh(
+                                script: 'git ls-files',
+                                returnStdout: true
+                            ).trim()
+                        }
+
+                    }
+
+                    else {
+
+                        echo "Not a PR or main branch"
+                        env.RUN_HELPER = 'false'
+                    }
+
+
+                    echo "Changed files:"
+                    echo changedFiles
+
+                    def relevantChange = changedFiles
+                        .readLines()
+                        .any { file ->
+
+                            file.startsWith(
+                                'Infrastructure/helper/'
+                            ) ||
+                            file.startsWith(
+                                'Infrastructure/modules/'
+                            ) ||
+                            file == 'Jenkinsfile-infra-helper' ||
+                            file == 'Infrastructure/.tflint.hcl'
+
+                        }
+
+                    env.RUN_HELPER =
+                        relevantChange.toString()
+
+                    echo "Run Helper Pipeline: ${env.RUN_HELPER}"
+
+                    if (!relevantChange) {
+                        echo "No relevant Helper changes found."
+                    }
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 3. TERRAFORM FORMAT
+        // ==========================================
+
+        stage('Terraform Format') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                sh '''
+                    terraform fmt -check -recursive \
+                    Infrastructure/helper
+
+                    terraform fmt -check -recursive \
+                    Infrastructure/modules
+                '''
+
+            }
+        }
+
+
+        // ==========================================
+        // 4. TERRAFORM INIT
+        // ==========================================
+
+        stage('Terraform Init') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        terraform init \
+                            -input=false \
+                            -lockfile=readonly
+                    '''
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 5. TERRAFORM VALIDATE
+        // ==========================================
+
+        stage('Terraform Validate') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        terraform validate
+                    '''
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 6. TFLINT
+        // ==========================================
+
+        stage('TFLint') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                sh '''
+                    tflint --init
+
+                    tflint --chdir=Infrastructure/helper
+
+                    for dir in Infrastructure/modules/*; do
+
+                        if [ -d "$dir" ]; then
+
+                            echo "Scanning $dir"
+
+                            tflint --chdir="$dir"
+
+                        fi
+
+                    done
+                '''
+
+            }
+        }
+
+
+        // ==========================================
+        // 7. CHECKOV SECURITY SCAN
+        // ==========================================
+
+        stage('Checkov Security Scan') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                sh '''
+                    checkov \
+                        -d Infrastructure/helper \
+                        --framework terraform
+
+                    checkov \
+                        -d Infrastructure/modules \
+                        --framework terraform
+                '''
+
+            }
+        }
+
+
+        // ==========================================
+        // 8. PR TRUST CHECK
+        // ==========================================
+
+        stage('PR Trust Check') {
+
+            when {
+                allOf {
+                    changeRequest()
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+                }
+            }
+
+            steps {
+
+                script {
+
+                    if (env.CHANGE_FORK?.trim()) {
+
+                        error(
+                            "Fork PRs are not permitted to access AWS credentials or Terraform state."
+                        )
+
+                    }
+
+                    echo "Trusted repository PR validation"
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 9. AWS IDENTITY CHECK
+        // ==========================================
+
+        stage('AWS Authentication Check') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            steps {
+
+                sh '''
+                    aws sts get-caller-identity
+                '''
+
+            }
+        }
+
+
+        // ==========================================
+        // 10. PR TERRAFORM PLAN
+        // ==========================================
+
+        stage('PR Terraform Plan') {
+
+            when {
+
+                allOf {
+
+                    changeRequest()
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        echo "Generating PR Terraform Plan"
+
+                        terraform plan \
+                            -input=false \
+                            -no-color \
+                            -lock-timeout=5m
+                    '''
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 11. MAIN BRANCH TERRAFORM PLAN
+        // ==========================================
+
+        stage('CD Terraform Plan') {
+
+            when {
+
+                allOf {
+
+                    branch 'main'
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        echo "Generating deployment plan"
+
+                        terraform plan \
+                            -input=false \
+                            -no-color \
+                            -lock-timeout=5m \
+                            -out=${TF_PLAN}
+
+                        terraform show -no-color ${TF_PLAN}
+                    '''
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 12. MANUAL APPROVAL
+        // ==========================================
+
+        stage('Approval for Deployment') {
+
+            when {
+
+                allOf {
+
+                    branch 'main'
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                timeout(time: 30, unit: 'MINUTES') {
+
+                    input(
+                        message: '''
+                        Review the Terraform Plan.
+
+                        Do you approve Helper Infrastructure deployment?
+                        ''',
+
+                        ok: 'Approve Deployment',
+
+                        submitterParameter: 'APPROVED_BY'
+                    )
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 13. TERRAFORM APPLY
+        // ==========================================
+
+        stage('Terraform Apply') {
+
+            when {
+
+                allOf {
+
+                    branch 'main'
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        echo "Applying approved Terraform Plan"
+
+                        terraform apply \
+                            -input=false \
+                            -lock-timeout=5m \
+                            ${TF_PLAN}
+                    '''
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 14. POST DEPLOYMENT VERIFICATION
+        // ==========================================
+
+        stage('Post Deployment Verification') {
+
+            when {
+
+                allOf {
+
+                    branch 'main'
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                dir("${TF_ROOT}") {
+
+                    sh '''
+                        echo "Verifying Terraform state"
+
+                        terraform state list
+
+                        echo "Verifying AWS identity"
+
+                        aws sts get-caller-identity
+                    '''
+
+                }
+
+            }
+        }
+
+    }
+
+
+    // ==========================================
+    // POST BUILD ACTIONS
+    // ==========================================
+
+    post {
+
+        success {
+
+            echo '''
+            =====================================
+            HELPER PIPELINE SUCCESSFUL
+            =====================================
+            '''
+
+        }
+
+        failure {
+
+            echo '''
+            =====================================
+            HELPER PIPELINE FAILED
+            CHECK JENKINS CONSOLE OUTPUT
+            =====================================
+            '''
+
+        }
+
+        aborted {
+
+            echo 'Helper deployment was aborted.'
+        }
+
+        always {
+
+            sh '''
+                rm -f Infrastructure/helper/tfplan
+            '''
+
+            deleteDir()
+
+        }
+
+    }
+
+}
