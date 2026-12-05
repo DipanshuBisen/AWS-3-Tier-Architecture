@@ -3,10 +3,10 @@ pipeline {
     agent none
 
     options {
-        timestamps()
-        disableConcurrentBuilds()
-        timeout(time: 180, unit: 'MINUTES')
-        skipDefaultCheckout(true)
+        timestamps()  // Console logs comes with the timestamp 
+        disableConcurrentBuilds() // One build at a time
+        timeout(time: 180, unit: 'MINUTES')  // Entire pipeline should need to run in 3 hours
+        skipDefaultCheckout(true)  // Skiping deafult code check beacuse i am cheking it stagewise
     }
 
     environment {
