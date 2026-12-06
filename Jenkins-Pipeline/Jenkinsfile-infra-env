@@ -8,7 +8,7 @@ pipeline {
         timeout(time: 180, unit: 'MINUTES')  // Entire pipeline should need to run in 3 hours
         skipDefaultCheckout(true)  // Skiping deafult code check beacuse i am cheking it stagewise
     }
-    
+
     environment {
         TF_IN_AUTOMATION = 'true'
         TF_INPUT = 'false'
@@ -357,6 +357,8 @@ pipeline {
             }
             
             steps {
+                
+                unstash 'source-code'
 
                 sh '''
                     terraform fmt -check -recursive \
@@ -364,6 +366,81 @@ pipeline {
 
                     terraform fmt -check -recursive \
                     Infrastructure/modules
+                '''
+
+            }
+
+        }
+
+
+        // ==========================================
+        // 7. PR TRUST CHECK
+        // ==========================================
+
+        stage('PR Trust Check') {
+
+            when {
+
+                allOf {
+
+                    changeRequest()
+
+                    expression {
+                        env.RUN_INFRA == 'true'
+                    }
+
+                }
+
+            }
+
+            steps {
+
+                script {
+
+                    if (env.CHANGE_FORK?.trim()) {
+
+                        error(
+                            "Fork PRs are not permitted to access AWS credentials or Terraform state."
+                        )
+
+                    }
+
+                    echo "Trusted repository PR validation"
+
+                }
+
+            }
+
+        }
+
+
+        // ==========================================
+        // 8. AWS AUTHENTICATION CHECK
+        // ==========================================
+
+        stage('AWS Authentication Check') {
+
+            when {
+
+                expression {
+
+                    env.RUN_INFRA == 'true' &&
+                    (env.BRANCH_NAME == 'main' || env.CHANGE_ID)
+
+                }
+
+            }
+
+            agent {
+                label 'terraform-agent'
+            }
+
+            steps {
+
+                unstash 'source-code'
+
+                sh '''
+                    aws sts get-caller-identity
                 '''
 
             }
@@ -388,6 +465,8 @@ pipeline {
             }
             
             steps {
+
+                unstash 'source-code'
 
                 script {
 
@@ -440,6 +519,8 @@ pipeline {
             
             steps {
 
+                unstash 'source-code'
+                
                 script {
 
                     sh '''
@@ -511,6 +592,8 @@ pipeline {
             
             steps {
 
+                unstash 'source-code'
+                
                 script {
 
                     def affectedEnvs = env.RUN_ENVS.split(',')
@@ -550,79 +633,6 @@ pipeline {
 
 
         // ==========================================
-        // 7. PR TRUST CHECK
-        // ==========================================
-
-        stage('PR Trust Check') {
-
-            when {
-
-                allOf {
-
-                    changeRequest()
-
-                    expression {
-                        env.RUN_INFRA == 'true'
-                    }
-
-                }
-
-            }
-
-            steps {
-
-                script {
-
-                    if (env.CHANGE_FORK?.trim()) {
-
-                        error(
-                            "Fork PRs are not permitted to access AWS credentials or Terraform state."
-                        )
-
-                    }
-
-                    echo "Trusted repository PR validation"
-
-                }
-
-            }
-
-        }
-
-
-        // ==========================================
-        // 8. AWS AUTHENTICATION CHECK
-        // ==========================================
-
-        stage('AWS Authentication Check') {
-
-            when {
-
-                expression {
-
-                    env.RUN_INFRA == 'true' &&
-                    (env.BRANCH_NAME == 'main' || env.CHANGE_ID)
-
-                }
-
-            }
-
-            agent {
-                label 'terraform-agent'
-            }
-
-            steps {
-
-                sh '''
-                    aws sts get-caller-identity
-                '''
-
-            }
-
-        }
-
-
-        // ==========================================
         // 9. PR TERRAFORM PLAN
         // ==========================================
 
@@ -647,6 +657,8 @@ pipeline {
             }
 
             steps {
+                
+                unstash 'source-code'
 
                 script {
 
@@ -708,6 +720,8 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+                
                 script {
 
                     def affectedEnvs = env.RUN_ENVS.split(',')
