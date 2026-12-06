@@ -675,6 +675,10 @@ pipeline {
                                 sh '''
                                     echo "Generating PR Terraform Plan"
 
+                                    terraform init \
+                                        -input=false \
+                                        -lockfile=readonly
+
                                     terraform plan \
                                         -input=false \
                                         -no-color \
@@ -721,7 +725,7 @@ pipeline {
             steps {
 
                 unstash 'source-code'
-                
+
                 script {
 
                     def affectedEnvs = env.RUN_ENVS.split(',')
@@ -740,6 +744,10 @@ pipeline {
 
                                 sh '''
                                     echo "Generating Terraform Plan"
+
+                                    terraform init \
+                                        -input=false \
+                                        -lockfile=readonly
 
                                     terraform plan \
                                         -input=false \
