@@ -8,7 +8,7 @@ pipeline {
         timeout(time: 180, unit: 'MINUTES')  // Entire pipeline should need to run in 3 hours
         skipDefaultCheckout(true)  // Skiping deafult code check beacuse i am cheking it stagewise
     }
-
+    
     environment {
         TF_IN_AUTOMATION = 'true'
         TF_INPUT = 'false'
