@@ -5,7 +5,7 @@ pipeline {
     options {
         timestamps()  // Console logs comes with the timestamp 
         disableConcurrentBuilds() // One build at a time
-        timeout(time: 180, unit: 'MINUTES')  // Entire pipeline should need to run in 3 hours
+        timeout(time: 180, unit: 'MINUTES')  // Entire pipeline should need to run in three hours
         skipDefaultCheckout(true)  // Skiping deafult code check beacuse i am cheking it stagewise
     }
 
