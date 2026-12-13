@@ -910,13 +910,15 @@ pipeline {
         }
 
         always {
-
-            sh '''
-                find Infrastructure/environments \
+            
+            node('terraform-agent') {
+                sh '''
+                    find Infrastructure/environments \
                     -type f -name tfplan -delete || true
-            '''
+                '''
 
-            deleteDir()
+                deleteDir()
+            }
 
         }
 

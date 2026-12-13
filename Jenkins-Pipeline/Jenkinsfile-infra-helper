@@ -1,4 +1,3 @@
-
 pipeline {
     //Giving stage level agent
     agent none
@@ -271,6 +270,10 @@ pipeline {
                 }
             }
 
+            agent {
+                label 'terraform-agent'
+            }
+
             steps {
 
                 sh '''
@@ -285,8 +288,79 @@ pipeline {
         }
 
 
+
         // ==========================================
-        // 4. TERRAFORM INIT
+        // 4. PR TRUST CHECK
+        // ==========================================
+
+        stage('PR Trust Check') {
+
+            when {
+
+                allOf {
+
+                    changeRequest()
+
+                    expression {
+                        env.RUN_HELPER == 'true'
+                    }
+
+                }
+
+            }
+
+            agent {
+                label 'terraform-agent'
+            }
+
+            steps {
+
+                script {
+
+                    if (env.CHANGE_FORK?.trim()) {
+
+                        error(
+                            "Fork PRs are not permitted to access AWS credentials or Terraform state."
+                        )
+
+                    }
+
+                    echo "Trusted repository PR validation"
+
+                }
+
+            }
+        }
+
+
+        // ==========================================
+        // 5. AWS AUTHENTICATION CHECK
+        // ==========================================
+
+        stage('AWS Authentication Check') {
+
+            when {
+                expression {
+                    env.RUN_HELPER == 'true'
+                }
+            }
+
+            agent {
+                label 'terraform-agent'
+            }
+
+            steps {
+
+                sh '''
+                    aws sts get-caller-identity
+                '''
+
+            }
+        }
+
+
+        // ==========================================
+        // 6. TERRAFORM INIT
         // ==========================================
 
         stage('Terraform Init') {
@@ -295,6 +369,10 @@ pipeline {
                 expression {
                     env.RUN_HELPER == 'true'
                 }
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -314,7 +392,7 @@ pipeline {
 
 
         // ==========================================
-        // 5. TERRAFORM VALIDATE
+        // 7. TERRAFORM VALIDATE
         // ==========================================
 
         stage('Terraform Validate') {
@@ -323,6 +401,10 @@ pipeline {
                 expression {
                     env.RUN_HELPER == 'true'
                 }
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -340,7 +422,7 @@ pipeline {
 
 
         // ==========================================
-        // 6. TFLINT
+        // 8. TFLINT
         // ==========================================
 
         stage('TFLint') {
@@ -349,6 +431,10 @@ pipeline {
                 expression {
                     env.RUN_HELPER == 'true'
                 }
+            }
+
+            agent {
+                label 'terrafrom-agent'
             }
 
             steps {
@@ -376,7 +462,7 @@ pipeline {
 
 
         // ==========================================
-        // 7. CHECKOV SECURITY SCAN
+        // 9. CHECKOV SECURITY SCAN
         // ==========================================
 
         stage('Checkov Security Scan') {
@@ -385,6 +471,10 @@ pipeline {
                 expression {
                     env.RUN_HELPER == 'true'
                 }
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -397,68 +487,6 @@ pipeline {
                     checkov \
                         -d Infrastructure/modules \
                         --framework terraform
-                '''
-
-            }
-        }
-
-
-        // ==========================================
-        // 8. PR TRUST CHECK
-        // ==========================================
-
-        stage('PR Trust Check') {
-
-            when {
-
-                allOf {
-
-                    changeRequest()
-
-                    expression {
-                        env.RUN_HELPER == 'true'
-                    }
-
-                }
-
-            }
-
-            steps {
-
-                script {
-
-                    if (env.CHANGE_FORK?.trim()) {
-
-                        error(
-                            "Fork PRs are not permitted to access AWS credentials or Terraform state."
-                        )
-
-                    }
-
-                    echo "Trusted repository PR validation"
-
-                }
-
-            }
-        }
-
-
-        // ==========================================
-        // 9. AWS AUTHENTICATION CHECK
-        // ==========================================
-
-        stage('AWS Authentication Check') {
-
-            when {
-                expression {
-                    env.RUN_HELPER == 'true'
-                }
-            }
-
-            steps {
-
-                sh '''
-                    aws sts get-caller-identity
                 '''
 
             }
@@ -483,6 +511,10 @@ pipeline {
 
                 }
 
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -521,6 +553,10 @@ pipeline {
 
                 }
 
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -608,6 +644,10 @@ pipeline {
 
             }
 
+            agent {
+                label 'terraform-agent'
+            }
+
             steps {
 
                 dir("${TF_ROOT}") {
@@ -644,6 +684,10 @@ pipeline {
 
                 }
 
+            }
+
+            agent {
+                label 'terraform-agent'
             }
 
             steps {
@@ -702,12 +746,13 @@ pipeline {
 
         always {
 
-            sh '''
-                rm -f Infrastructure/helper/tfplan || true
-            '''
+           node('terraform-agent') {
+                sh '''
+                    rm -f Infrastructure/helper/tfplan || true
+                '''
 
-            deleteDir()
-
+                deleteDir()
+           }
         }
 
     }
