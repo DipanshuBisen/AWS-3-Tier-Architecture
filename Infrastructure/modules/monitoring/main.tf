@@ -34,7 +34,7 @@ resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "reds_memory" {
+resource "aws_cloudwatch_metric_alarm" "rds_memory" {
   alarm_name = "${var.environment}-rds-low-memory"
   comparison_operator = "LessThanThreshold"
   evaluation_periods = "2"

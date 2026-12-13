@@ -374,7 +374,7 @@ pipeline {
 
 
         // ==========================================
-        // 7. PR TRUST CHECK
+        // 4. PR TRUST CHECK
         // ==========================================
 
         stage('PR Trust Check') {
@@ -415,7 +415,7 @@ pipeline {
 
 
         // ==========================================
-        // 8. AWS AUTHENTICATION CHECK
+        // 5. AWS AUTHENTICATION CHECK
         // ==========================================
 
         stage('AWS Authentication Check') {
@@ -449,7 +449,7 @@ pipeline {
 
 
         // ==========================================
-        // 4. TERRAFORM INIT AND VALIDATE
+        // 6. TERRAFORM INIT AND VALIDATE
         // ==========================================
 
         stage('Terraform Init and Validate') {
@@ -502,7 +502,7 @@ pipeline {
 
 
         // ==========================================
-        // 5. TFLINT
+        // 7. TFLINT
         // ==========================================
 
         stage('TFLint') {
@@ -528,12 +528,23 @@ pipeline {
                         --config=Infrastructure/.tflint.hcl
                     '''
 
-                    def affectedEnvs = env.RUN_ENVS.split(',')
+                   def affectedEnvs = (env.RUN_ENVS ?: '')
+                        .split(',')
+                        .collect { it.trim() }
+                        .findAll { it }
 
                     // Scan affected environment roots
 
                     for (targetEnv in affectedEnvs) {
 
+                        
+                        def envDir =
+                            "Infrastructure/environments/${targetEnv}"
+
+                        if (!fileExists(envDir)) {
+                            error("Environment directory not found: ${envDir}")
+                        }
+                        
                         echo "TFLint scanning ${targetEnv}"
 
                         sh """
@@ -575,7 +586,7 @@ pipeline {
 
 
         // ==========================================
-        // 6. CHECKOV SECURITY SCAN
+        // 8. CHECKOV SECURITY SCAN
         // ==========================================
 
         stage('Checkov Security Scan') {
