@@ -631,7 +631,8 @@ pipeline {
                         sh '''
                             checkov \
                                 -d Infrastructure/modules \
-                                --framework terraform
+                                --framework terraform \
+                                --quie   //this will show the faild log and skip success
                         '''
 
                     }
