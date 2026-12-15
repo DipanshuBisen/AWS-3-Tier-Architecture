@@ -1,5 +1,6 @@
+
 pipeline {
-    //Giving stage level agent
+
     agent none
 
     options {
@@ -11,10 +12,13 @@ pipeline {
 
     environment {
         TF_ROOT = 'Infrastructure/helper'
+
         TF_IN_AUTOMATION = 'true'
         TF_INPUT = 'false'
         TF_PLAN = 'tfplan'
+
         RUN_HELPER = 'false'
+        MODULES_CHANGED = 'false'
     }
 
     stages {
@@ -24,22 +28,30 @@ pipeline {
         // ==========================================
 
         stage('Checkout') {
-            
+
             agent {
-                    label 'terraform-agent'
+                label 'terraform-agent'
             }
 
             steps {
+
                 checkout scm
 
                 sh '''
                     echo "================================"
+                    echo "Helper Infrastructure Pipeline"
                     echo "Branch: $BRANCH_NAME"
                     echo "Build: $BUILD_NUMBER"
                     echo "================================"
 
                     git status --short
                 '''
+
+                stash(
+                    name: 'source-code',
+                    includes: '**/*,.git/**',
+                    useDefaultExcludes: false
+                )
             }
         }
 
@@ -49,19 +61,22 @@ pipeline {
         // ==========================================
 
         stage('Change Detection') {
-            
+
             agent {
-                    label 'terraform-agent'
+                label 'terraform-agent'
             }
-            
+
             steps {
+
+                unstash 'source-code'
+
                 script {
 
                     def baseCommit = ''
                     def changedFiles = ''
 
                     // ----------------------------------
-                    // PULL REQUEST CHANGE DETECTION
+                    // PULL REQUEST
                     // ----------------------------------
 
                     if (env.CHANGE_ID) {
@@ -95,54 +110,53 @@ pipeline {
 
                     }
 
+
                     // ----------------------------------
-                    // MAIN BRANCH CHANGE DETECTION
+                    // MAIN BRANCH
                     // ----------------------------------
 
                     else if (env.BRANCH_NAME == 'main') {
 
                         echo "Main branch detected"
 
+                        def previousCommit =
+                            env.GIT_PREVIOUS_SUCCESSFUL_COMMIT?.trim()
+
                         // First preference:
-                        // Previous successful build commit
+                        // Previous successful Jenkins build
 
-                        if (env.GIT_PREVIOUS_SUCCESSFUL_COMMIT) {
+                        if (previousCommit) {
 
-                            def previousCommitExists = sh(
+                            def commitExists = sh(
                                 script: """
                                     git cat-file -e \
-                                    ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT}^{commit}
+                                    ${previousCommit}^{commit}
                                 """,
                                 returnStatus: true
                             ) == 0
 
-                            def previousCommitIsAncestor = false
+                            if (commitExists) {
 
-                            if (previousCommitExists) {
-
-                                previousCommitIsAncestor = sh(
+                                def isAncestor = sh(
                                     script: """
                                         git merge-base --is-ancestor \
-                                        ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT} HEAD
+                                        ${previousCommit} HEAD
                                     """,
                                     returnStatus: true
                                 ) == 0
 
+                                if (isAncestor) {
+
+                                    baseCommit = previousCommit
+
+                                    echo "Using previous successful commit"
+                                }
                             }
-
-                            if (previousCommitIsAncestor) {
-
-                                baseCommit =
-                                    env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
-
-                                echo "Using previous successful commit"
-
-                            }
-
                         }
 
+
                         // Second preference:
-                        // Previous commit in Git history
+                        // Previous Git commit
 
                         if (!baseCommit) {
 
@@ -159,12 +173,11 @@ pipeline {
                                 ).trim()
 
                                 echo "Using previous Git commit"
-
                             }
-
                         }
 
-                        // Compare changes when base commit exists
+
+                        // Compare changes
 
                         if (baseCommit) {
 
@@ -178,28 +191,23 @@ pipeline {
 
                         }
 
-                        // First-ever build:
-                        // No previous successful commit
-                        // No parent commit
-                        // Inspect all tracked repository files
+                        // First-ever main build
 
                         else {
 
-                            echo "FIRST MAIN BRANCH BUILD DETECTED"
-
+                            echo "FIRST MAIN BRANCH BUILD"
                             echo "Inspecting all tracked files"
 
                             changedFiles = sh(
                                 script: 'git ls-files',
                                 returnStdout: true
                             ).trim()
-
                         }
-
                     }
 
+
                     // ----------------------------------
-                    // FEATURE / OTHER BRANCH
+                    // OTHER BRANCHES
                     // ----------------------------------
 
                     else {
@@ -207,21 +215,41 @@ pipeline {
                         echo "Not a PR or main branch"
 
                         env.RUN_HELPER = 'false'
-
                     }
 
 
                     // ----------------------------------
-                    // CHECK RELEVANT FILE CHANGES
+                    // DISPLAY CHANGED FILES
                     // ----------------------------------
 
                     echo "================================"
-                    echo "Changed Files:"
+                    echo "Changed Files"
                     echo "================================"
 
                     echo changedFiles
 
-                    def relevantChange = changedFiles
+
+                    // ----------------------------------
+                    // DETECT SHARED MODULE CHANGES
+                    // ----------------------------------
+
+                    def modulesChanged = changedFiles
+                        .readLines()
+                        .any { file ->
+
+                            file.startsWith(
+                                'Infrastructure/modules/'
+                            ) ||
+
+                            file == 'Infrastructure/.tflint.hcl'
+                        }
+
+
+                    // ----------------------------------
+                    // DETECT HELPER CHANGES
+                    // ----------------------------------
+
+                    def helperChanged = changedFiles
                         .readLines()
                         .any { file ->
 
@@ -236,21 +264,30 @@ pipeline {
                             file == 'Jenkinsfile-infra-helper' ||
 
                             file == 'Infrastructure/.tflint.hcl'
-
                         }
 
-                    env.RUN_HELPER = relevantChange.toString()
+
+                    // ----------------------------------
+                    // SET PIPELINE VARIABLES
+                    // ----------------------------------
+
+                    env.MODULES_CHANGED =
+                        modulesChanged.toString()
+
+                    env.RUN_HELPER =
+                        helperChanged.toString()
+
 
                     echo "================================"
-                    echo "Run Helper Pipeline: ${env.RUN_HELPER}"
+                    echo "MODULES CHANGED: ${env.MODULES_CHANGED}"
+                    echo "RUN HELPER: ${env.RUN_HELPER}"
                     echo "================================"
 
-                    if (!relevantChange) {
+                    if (!helperChanged) {
 
                         echo "No relevant Helper changes found."
 
                         echo "Skipping Helper CI/CD pipeline."
-
                     }
 
                 }
@@ -276,6 +313,8 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 sh '''
                     terraform fmt -check -recursive \
                     Infrastructure/helper
@@ -283,10 +322,8 @@ pipeline {
                     terraform fmt -check -recursive \
                     Infrastructure/modules
                 '''
-
             }
         }
-
 
 
         // ==========================================
@@ -304,9 +341,7 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             agent {
@@ -322,13 +357,10 @@ pipeline {
                         error(
                             "Fork PRs are not permitted to access AWS credentials or Terraform state."
                         )
-
                     }
 
                     echo "Trusted repository PR validation"
-
                 }
-
             }
         }
 
@@ -340,8 +372,11 @@ pipeline {
         stage('AWS Authentication Check') {
 
             when {
+
                 expression {
-                    env.RUN_HELPER == 'true'
+
+                    env.RUN_HELPER == 'true' &&
+                    (env.BRANCH_NAME == 'main' || env.CHANGE_ID)
                 }
             }
 
@@ -351,19 +386,22 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 sh '''
+                    echo "Checking AWS authentication"
+
                     aws sts get-caller-identity
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 6. TERRAFORM INIT
+        // 6. TERRAFORM INIT AND VALIDATE
         // ==========================================
 
-        stage('Terraform Init') {
+        stage('Terraform Init and Validate') {
 
             when {
                 expression {
@@ -377,52 +415,28 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 dir("${TF_ROOT}") {
 
                     sh '''
+                        echo "Initializing Helper Terraform"
+
                         terraform init \
                             -input=false \
                             -lockfile=readonly
-                    '''
 
-                }
+                        echo "Validating Helper Terraform"
 
-            }
-        }
-
-
-        // ==========================================
-        // 7. TERRAFORM VALIDATE
-        // ==========================================
-
-        stage('Terraform Validate') {
-
-            when {
-                expression {
-                    env.RUN_HELPER == 'true'
-                }
-            }
-
-            agent {
-                label 'terraform-agent'
-            }
-
-            steps {
-
-                dir("${TF_ROOT}") {
-
-                    sh '''
                         terraform validate
                     '''
-
                 }
-
             }
         }
 
 
         // ==========================================
-        // 8. TFLINT
+        // 7. TFLINT
         // ==========================================
 
         stage('TFLint') {
@@ -434,35 +448,62 @@ pipeline {
             }
 
             agent {
-                label 'terrafrom-agent'
+                label 'terraform-agent'
             }
 
             steps {
 
-                sh '''
-                    tflint --init
+                unstash 'source-code'
 
-                    tflint --chdir=Infrastructure/helper
+                script {
 
-                    for dir in Infrastructure/modules/*; do
+                    // Initialize TFLint plugins
 
-                        if [ -d "$dir" ]; then
+                    sh '''
+                        tflint --init \
+                        --config="$WORKSPACE/Infrastructure/.tflint.hcl"
+                    '''
 
-                            echo "Scanning $dir"
 
-                            tflint --chdir="$dir"
+                    // Scan Helper root
 
-                        fi
+                    echo "TFLint scanning Helper infrastructure"
 
-                    done
-                '''
+                    sh '''
+                        tflint \
+                        --chdir=Infrastructure/helper \
+                        --config="$WORKSPACE/Infrastructure/.tflint.hcl"
+                    '''
 
+
+                    // Scan shared modules
+
+                    if (env.MODULES_CHANGED == 'true') {
+
+                        sh '''
+                            for dir in Infrastructure/modules/*; do
+
+                                if [ -d "$dir" ]; then
+
+                                    echo "Scanning module: $dir"
+
+                                    tflint \
+                                    --chdir="$dir" \
+                                    --config="$WORKSPACE/Infrastructure/.tflint.hcl"
+
+                                fi
+
+                            done
+                        '''
+                    }
+
+                }
             }
         }
 
 
         // ==========================================
-        // 9. CHECKOV SECURITY SCAN
+        // 8. CHECKOV SECURITY SCAN
         // ==========================================
 
         stage('Checkov Security Scan') {
@@ -479,22 +520,27 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 sh '''
+                    echo "Checkov scanning Helper infrastructure"
+
                     checkov \
                         -d Infrastructure/helper \
                         --framework terraform
+
+                    echo "Checkov scanning shared modules"
 
                     checkov \
                         -d Infrastructure/modules \
                         --framework terraform
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 10. PR TERRAFORM PLAN
+        // 9. PR TERRAFORM PLAN
         // ==========================================
 
         stage('PR Terraform Plan') {
@@ -508,9 +554,7 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             agent {
@@ -519,27 +563,32 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 dir("${TF_ROOT}") {
 
                     sh '''
                         echo "Generating PR Terraform Plan"
+
+                        terraform init \
+                            -input=false \
+                            -lockfile=readonly
 
                         terraform plan \
                             -input=false \
                             -no-color \
                             -lock-timeout=5m
                     '''
-
                 }
             }
         }
 
 
         // ==========================================
-        // 11. MAIN BRANCH TERRAFORM PLAN
+        // 10. MAIN BRANCH TERRAFORM PLAN
         // ==========================================
 
-        stage('CD Terraform Plan') {
+        stage('Main Terraform Plan') {
 
             when {
 
@@ -550,9 +599,7 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             agent {
@@ -561,10 +608,16 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 dir("${TF_ROOT}") {
 
                     sh '''
-                        echo "Generating deployment plan"
+                        echo "Generating Helper deployment plan"
+
+                        terraform init \
+                            -input=false \
+                            -lockfile=readonly
 
                         terraform plan \
                             -input=false \
@@ -572,16 +625,25 @@ pipeline {
                             -lock-timeout=5m \
                             -out="$TF_PLAN"
 
-                        terraform show -no-color "$TF_PLAN"
-                    '''
+                        echo "Displaying Terraform Plan"
 
+                        terraform show \
+                            -no-color "$TF_PLAN"
+                    '''
                 }
+
+                // Preserve the exact plan for the Apply stage.
+
+                stash(
+                    name: 'helper-terraform-plan',
+                    includes: 'Infrastructure/helper/tfplan'
+                )
             }
         }
 
 
         // ==========================================
-        // 12. MANUAL APPROVAL
+        // 11. MANUAL APPROVAL
         // ==========================================
 
         stage('Approval for Deployment') {
@@ -595,37 +657,36 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             steps {
 
                 timeout(time: 30, unit: 'MINUTES') {
 
-                    input(
+                    script {
 
-                        message: '''
-                        Review the Terraform Plan.
+                        def approver = input(
+                            message: '''
+                            Review the Terraform Plan.
 
-                        Do you approve Helper Infrastructure deployment?
-                        ''',
+                            Do you approve Helper Infrastructure deployment?
+                            ''',
 
-                        ok: 'Approve Deployment',
+                            ok: 'Approve Deployment',
 
-                        submitterParameter: 'APPROVED_BY'
+                            submitterParameter: 'APPROVED_BY'
+                        )
 
-                    )
-
+                        echo "Deployment approved by: ${approver}"
+                    }
                 }
-
             }
         }
 
 
         // ==========================================
-        // 13. TERRAFORM APPLY
+        // 12. TERRAFORM APPLY
         // ==========================================
 
         stage('Terraform Apply') {
@@ -639,9 +700,7 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             agent {
@@ -650,24 +709,30 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+                unstash 'helper-terraform-plan'
+
                 dir("${TF_ROOT}") {
 
                     sh '''
                         echo "Applying approved Terraform Plan"
+
+                        terraform init \
+                            -input=false \
+                            -lockfile=readonly
 
                         terraform apply \
                             -input=false \
                             -lock-timeout=5m \
                             "$TF_PLAN"
                     '''
-
                 }
             }
         }
 
 
         // ==========================================
-        // 14. POST DEPLOYMENT VERIFICATION
+        // 13. POST DEPLOYMENT VERIFICATION
         // ==========================================
 
         stage('Post Deployment Verification') {
@@ -681,9 +746,7 @@ pipeline {
                     expression {
                         env.RUN_HELPER == 'true'
                     }
-
                 }
-
             }
 
             agent {
@@ -692,18 +755,23 @@ pipeline {
 
             steps {
 
+                unstash 'source-code'
+
                 dir("${TF_ROOT}") {
 
                     sh '''
-                        echo "Verifying Terraform state"
+                        echo "Verifying Terraform State"
+
+                        terraform init \
+                            -input=false \
+                            -lockfile=readonly
 
                         terraform state list
 
-                        echo "Verifying AWS identity"
+                        echo "Verifying AWS Identity"
 
                         aws sts get-caller-identity
                     '''
-
                 }
             }
         }
@@ -724,7 +792,6 @@ pipeline {
             HELPER PIPELINE SUCCESSFUL
             =====================================
             '''
-
         }
 
         failure {
@@ -735,26 +802,23 @@ pipeline {
             CHECK JENKINS CONSOLE OUTPUT
             =====================================
             '''
-
         }
 
         aborted {
 
             echo 'Helper deployment was aborted.'
-
         }
 
         always {
 
-           node('terraform-agent') {
+            node('terraform-agent') {
+
                 sh '''
                     rm -f Infrastructure/helper/tfplan || true
                 '''
 
                 deleteDir()
-           }
+            }
         }
-
     }
-
 }
